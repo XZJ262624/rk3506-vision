@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>行车回放</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--green:#68e3ad;--muted:#9cb4be;--line:#2b414b}
+body{margin:0;background:#0b141a;color:#edf5f6;font:15px/1.5 "Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1216px;margin:auto;padding:clamp(14px,3vw,40px)}
+header,nav,.toolbar,footer{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header{margin-bottom:18px;justify-content:space-between}
+h1{font-size:22px;margin:0}
+time,dt,footer{font-size:14px;color:var(--muted)}
+section{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:24px}
+figure{position:relative;margin:0;background:#03080a;aspect-ratio:4/3;overflow:hidden;border-radius:8px}
+video,canvas,#gap{position:absolute;inset:0;width:100%;height:100%}
+canvas{pointer-events:none}
+#gap:not([hidden]){display:grid;place-items:center;background:#070d11;color:var(--muted)}
+input{accent-color:var(--green)}
+input[type=range]{width:100%;margin:12px 0;height:16px;cursor:pointer}
+button{color:inherit;background:#192b35;border:1px solid #344b56;border-radius:6px;padding:6px 12px;cursor:pointer;font:inherit}
+button:hover:not(:disabled){border-color:var(--green)}
+button:disabled{opacity:.4;cursor:default}
+button#play{background:var(--green);color:#08271c;border:none;font-weight:700}
+nav time{margin-left:auto}
+aside{min-width:0}
+.toolbar{justify-content:space-between}
+label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+dl{border-top:1px solid var(--line);display:grid;grid-template-columns:max-content 1fr;gap:12px;padding-top:16px;margin:16px 0 20px}
+dd{margin:0;text-align:right;overflow-wrap:anywhere}
+#values{color:var(--green);font:600 16px/1.4 Consolas,monospace}
+aside button{font-size:14px}
+footer{border-top:1px solid var(--line);margin-top:20px;padding-top:10px}
+#packets{display:flex;gap:8px}
+@media(max-width:880px){section{grid-template-columns:1fr}aside{display:grid;grid-template-columns:1fr 1fr;gap:12px}aside>div{grid-column:1/-1}dl{margin:0}aside dl:last-of-type{grid-column:1/-1}}
+@media(max-width:560px){aside{display:block}dl{margin:16px 0}nav time{margin-left:0}}
+</style>
+<main>
+  <header><h1 id="title">行车回放</h1><time id="clock"></time></header>
+  <section>
+    <div>
+      <figure>
+        <video id="video" muted playsinline preload="auto"></video>
+        <canvas id="overlay" width="640" height="480"></canvas>
+        <div id="gap">载入中</div>
+      </figure>
+      <input id="seek" type="range" min="0" value="0" step="1" aria-label="回放进度">
+      <nav>
+        <button id="play">播放</button>
+        <button id="prev" title="左方向键">上一帧</button>
+        <button id="next" title="右方向键">下一帧</button>
+        <time id="elapsed"></time>
+      </nav>
+    </div>
+    <aside>
+      <div class="toolbar">
+        <label><input type="checkbox" id="boxes" checked>数字框</label>
+        <label><input type="checkbox" id="line" checked>红线</label>
+      </div>
+      <dl>
+        <dt>相机帧</dt><dd id="camera"></dd>
+        <dt>识别模式</dt><dd id="mode"></dd>
+        <dt>帧诊断</dt><dd id="reason"></dd>
+        <dt>本帧组包</dt><dd id="built"></dd>
+        <dt>处理耗时</dt><dd id="cost"></dd>
+      </dl>
+      <dl>
+        <dt>UART 序号</dt><dd id="seq"></dd>
+        <dt>发送结果</dt><dd id="status"></dd>
+        <dt>实发六值</dt><dd id="values"></dd>
+        <dt>组包原因</dt><dd id="packetReason"></dd>
+      </dl>
+      <div id="packets"><button id="back">上一包</button><button id="forward">下一包</button></div>
+      <dl>
+        <dt>主控阶段</dt><dd id="phase"></dd>
+        <dt>中段收包序号</dt><dd id="mcuSeq"></dd>
+        <dt>锁定方向</dt><dd id="direction"></dd>
+      </dl>
+    </aside>
+  </section>
+  <footer>画面和遥测按归档时间同步。串口与主控显示最近一次记录，缺图时显示最近一帧诊断。</footer>
+</main>
+<script type="application/json" id="data"><!--TRIP_DATA--></script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const log = JSON.parse(el("data").textContent);
+const {trip, frames, packets} = log;
+const video = el("video"), seek = el("seek"), ctx = el("overlay").getContext("2d");
+const duration = trip.duration_ms;
+const phases = ["识别","等待空仓","等待装药","去程","等待取药","返程延时","返程","到达药房","故障","取消"];
+const directions = {"-1":"左转","0":"未定","1":"右转"};
+const modes = {TRACK:"跟踪",SEARCH:"全图搜索",LOST:"丢失",WAIT:"等待搜索",ERROR:"异常"};
+const reasons = {
+  NO_CARD:"未检测到牌",DIGIT_FAIL:"数字未读出",TRACK_LOST:"跟踪丢失",RED_LOST:"红线定位失败",
+  UNSTABLE:"连续确认未通过",COUNT_DROP:"牌数减少保护",AMBIGUOUS:"位置有歧义",
+  OK:"已确认",NOT_DUE:"未到发送时刻",SEARCHING:"搜索中",BAD_FRAME:"图像异常"
+};
+const statuses = {SENT:"已发送",REPLACED:"被新包替换",WRITE_ERROR:"写串口失败"};
+const text = (id, value) => { el(id).textContent = value ?? "—"; };
+const reasonName = event => reasons[event?.reason] ?? event?.reason;
+const pad = n => String(n).padStart(2,"0");
+const elapsed = ms => pad(Math.floor(ms/60000)) + ":" + pad(Math.floor(ms/1000)%60)
+    + "." + String(Math.floor(ms)%1000).padStart(3,"0");
+const wallClock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone:"Asia/Shanghai", hour12:false, year:"numeric",month:"2-digit",day:"2-digit",
+  hour:"2-digit",minute:"2-digit",second:"2-digit",fractionalSecondDigits:3
+});
+let position = 0, playing = false, useVideo = log.video, lastTick = 0;
+let packetIndex = -1, animation;
+let unavailable = "本趟未收到视频";
+seek.max = duration;
+text("title", trip.room + " 号房行车回放");
+document.title = el("title").textContent;
+
+function at(series, ms) {
+  let left = 0, right = series.length;
+  while (left < right) {
+    const mid = Math.floor((left + right)/2);
+    if (series[mid].t <= ms) left = mid + 1;
+    else right = mid;
+  }
+  return left - 1;
+}
+
+function draw(frame) {
+  ctx.clearRect(0,0,640,480);
+  if (!frame) return;
+  if (el("line").checked && frame.divider) {
+    const [slope, intercept, top, bottom] = frame.divider;
+    ctx.beginPath();
+    ctx.moveTo(slope*top+intercept, top);
+    ctx.lineTo(slope*bottom+intercept, bottom);
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.strokeStyle = "#e4253b";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+  if (!el("boxes").checked) return;
+  ctx.font = "bold 16px sans-serif";
+  ctx.lineWidth = 3;
+  for (const [index, card] of frame.cards.entries()) {
+    const [x,y,w,h,digit] = card;
+    const color = digit >= 0 ? "#46e1a0" : "#ffbe3e";
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x,y,w,h);
+    const left = Math.min(584,x), top = y >= 24 ? y-24 : y;
+    ctx.fillStyle = "#0a181e";
+    ctx.fillRect(left,top,56,24);
+    ctx.fillStyle = color;
+    ctx.fillText("#" + (index+1) + "  " + (digit >= 0 ? digit : "?"),left+5,top+17);
+  }
+}
+
+function show(ms, selectedPacket) {
+  position = Math.max(0, Math.min(duration, Math.round(ms)));
+  packetIndex = selectedPacket ?? at(packets,position);
+  seek.value = position;
+  text("clock", wallClock.format(trip.start_ms+position));
+  text("elapsed", elapsed(position) + " / " + elapsed(duration));
+  const i = at(frames,position);
+  const frame = frames[i], packet = packets[packetIndex];
+  const visible = useVideo && frame && position-frame.t < 500;
+  el("gap").hidden = !!visible;
+  if (!visible) text("gap", useVideo ? "此处缺少图传画面" : unavailable);
+  draw(visible ? frame : null);
+  const diag = visible ? frame.diag : log.vision[at(log.vision,position)];
+  text("camera", visible ? frame.seq : diag?.id);
+  text("mode", modes[diag?.mode] ?? diag?.mode);
+  text("reason", reasonName(diag));
+  text("built", diag?.seq >= 0 ? diag.seq : null);
+  text("cost", diag?.cost ? (Number(diag.cost)/1000).toFixed(2) + " ms" : null);
+  text("seq", packet?.seq);
+  text("status", packet?.status === "SENT" ? (packet.valid ? "已发送 · 有效" : "已发送 · 无效") : statuses[packet?.status]);
+  text("values", packet?.status === "SENT" ? packet.data.join("  ") : null);
+  text("packetReason", reasonName(packet?.diag));
+  const phase = log.phases[at(log.phases,position)]?.phase;
+  const mcu = log.mcu[at(log.mcu,position)];
+  text("phase", phases[phase] ?? phase);
+  text("mcuSeq", mcu?.seq);
+  text("direction", directions[mcu?.direction]);
+  el("prev").disabled = !useVideo || (visible ? i<1 : i<0);
+  el("next").disabled = !useVideo || i+1>=frames.length;
+  el("back").disabled = packetIndex < 1;
+  el("forward").disabled = packetIndex+1 >= packets.length;
+}
+
+function pause() {
+  cancelAnimationFrame(animation);
+  playing = false;
+  video.pause();
+  text("play","播放");
+}
+
+function jump(ms, selectedPacket) {
+  pause();
+  show(ms, selectedPacket);
+  // Seek inside the intended sample even if its PTS rounded down to whole ms.
+  if (useVideo) video.currentTime = position/1000 + 0.001;
+}
+
+function stepFrame(direction) {
+  const index = at(frames,position);
+  const request = direction < 0 && !el("gap").hidden ? index : index+direction;
+  if (frames[request]) jump(frames[request].t);
+}
+
+function stepPacket(delta) {
+  const request = packetIndex + delta;
+  if (packets[request]) jump(packets[request].t, request);
+}
+
+function tick(now) {
+  if (!playing) return;
+  show(useVideo ? video.currentTime*1000 : position+now-lastTick);
+  lastTick = now;
+  if (position >= duration) pause();
+  else animation = requestAnimationFrame(tick);
+}
+
+function videoError() {
+  useVideo = false;
+  unavailable = "视频无法播放，请检查同目录的 camera.mp4";
+  show(position);
+}
+
+el("play").onclick = () => {
+  if (playing) return pause();
+  if (position >= duration) jump(0);
+  if (useVideo) video.play().catch(error => {
+    if (error.name !== "AbortError") videoError();
+  });
+  playing = true;
+  text("play","暂停");
+  lastTick = performance.now();
+  animation = requestAnimationFrame(tick);
+};
+video.onended = () => { pause(); show(duration); };
+video.onerror = videoError;
+if (useVideo) video.src = "camera.mp4";
+seek.oninput = () => jump(Number(seek.value));
+el("prev").onclick = () => stepFrame(-1);
+el("next").onclick = () => stepFrame(1);
+el("back").onclick = () => stepPacket(-1);
+el("forward").onclick = () => stepPacket(1);
+el("boxes").onchange = el("line").onchange = () => show(position, packetIndex);
+document.addEventListener("keydown", event => {
+  if (event.target === seek || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    if (useVideo) stepFrame(event.key === "ArrowLeft" ? -1 : 1);
+  }
+});
+show(0);
+</script>
+</html>

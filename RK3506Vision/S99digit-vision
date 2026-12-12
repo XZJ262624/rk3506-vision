@@ -1,0 +1,109 @@
+#!/bin/sh
+# RK3506, 0c45:6368. No format, frame interval or UART changes here.
+app=/userdata/digit-vision/vision_service
+[ ! -x /opt/digit-vision/vision_service ] || app=/opt/digit-vision/vision_service
+pid=/run/digit-vision.pid
+watch=/run/digit-vision-watch.pid
+stats=/run/digit-vision.stats
+ctrl=/sys/devices/platform/ff780000.usb
+driver=/sys/bus/platform/drivers/dwc2
+cam=$ctrl/usb1/1-1
+script=/etc/init.d/S99digit-vision
+running() {
+    p=$(cat "$pid" 2>/dev/null) || return 1
+    case "$p" in ''|*[!0-9]*) return 1;; esac
+    [ "$(readlink /proc/"$p"/exe)" = "$app" ]
+}
+camera_ok() {
+    [ "$(readlink -f "$ctrl/driver")" = "$driver" ] &&
+    [ "$(readlink -f /sys/class/video4linux/video0/device/..)" = "$cam" ] &&
+    [ "$(cat "$cam/idVendor" 2>/dev/null)" = 0c45 ] &&
+    [ "$(cat "$cam/idProduct" 2>/dev/null)" = 6368 ] || return 1
+    set -- "$ctrl"/usb*/[0-9]*-*/idVendor
+    [ "$#" = 1 ] && [ "$1" = "$cam/idVendor" ]
+}
+configure() {
+    camera_ok || return 1
+    timeout 4 v4l2-ctl -d /dev/video0 -c auto_exposure=1 &&
+    timeout 4 v4l2-ctl -d /dev/video0 -c exposure_time_absolute=100
+}
+start_app() {
+    running && return 0
+    configure || echo "camera controls unavailable, allowing service retry" >&2
+    start-stop-daemon -S -q -b -m -p "$pid" -x "$app" -- /dev/video0 /dev/ttyS1 9>&-
+}
+stop_app() {
+    running || return 0
+    start-stop-daemon -K -q -p "$pid" -x "$app" || return 1
+    for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        if ! running; then rm -f "$pid"; return 0; fi
+        sleep 1
+    done
+    return 1
+}
+restore_camera() {
+    if [ ! -L "$ctrl/driver" ]; then
+        printf '%s' ff780000.usb > "$driver/bind" || return 1
+    fi
+    sleep 4
+    start_app
+}
+recover() {
+    camera_ok && running || return 1
+    stop_app || return 1
+    trap 'restore_camera' EXIT
+    trap 'exit 1' HUP INT TERM
+    if camera_ok; then
+        printf '%s' ff780000.usb > "$driver/unbind" || exit 1
+        sleep 5
+    fi
+    restore_camera || exit 1
+    trap - EXIT HUP INT TERM
+}
+monitor() {
+    last=$(cat "$stats" 2>/dev/null)
+    zeros=0; tries=0; since=0
+    while sleep 3; do
+        [ "$(cat "$watch" 2>/dev/null)" = "$$" ] && running || return 0
+        line=$(cat "$stats" 2>/dev/null) || continue
+        [ "$line" != "$last" ] || continue
+        last=$line
+        case " $line " in
+            *" captured=0 "*) zeros=$((zeros+1));;
+            *) zeros=0; continue;;
+        esac
+        [ "$zeros" -ge 2 ] && camera_ok || continue
+        read -r up rest < /proc/uptime
+        now=${up%%.*}
+        if [ "$since" -eq 0 ] || [ $((now-since)) -ge 300 ]; then tries=0; since=$now; fi
+        [ "$tries" -lt 2 ] || continue
+        tries=$((tries+1)); zeros=0
+        echo "$now: two empty capture windows, camera recovery $tries"
+        "$script" recover "$$" "$line" || :
+        last=$(cat "$stats" 2>/dev/null)
+    done
+}
+case "$1" in
+    watch) monitor; exit $?;;
+    restart) "$script" stop && "$script" start; exit $?;;
+esac
+exec 9>/run/digit-vision.lock
+flock 9 || exit 1
+case "$1" in
+    start)
+        start_app || exit 1
+        "$script" watch </dev/null >/run/digit-vision-watch.log 2>&1 9>&- &
+        echo "$!" > "$watch"
+        ;;
+    stop)
+        rm -f "$watch"
+        stop_app
+        ;;
+    recover)
+        case " $3 " in *" captured=0 "*) ;; *) exit 2;; esac
+        [ "$(cat "$watch" 2>/dev/null)" = "$2" ] &&
+        [ "$(cat "$stats" 2>/dev/null)" = "$3" ] || exit 0
+        recover
+        ;;
+    *) exit 2;;
+esac

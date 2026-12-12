@@ -1,0 +1,38 @@
+#!/bin/sh
+service=/etc/init.d/S99wifi-preview
+base=/userdata/digit-vision/wifi-jp4-v1
+pidfile=/run/wifi-preview-watch.pid
+
+case "$1" in
+    start)
+        "$service" watch </dev/null >/dev/null 2>&1 &
+        ;;
+    watch)
+        exec 9>/run/wifi-preview.lock
+        flock -n 9 || exit 0
+        echo "$$" > "$pidfile"
+        child=
+        trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi; rm -f "$pidfile"; exit 0' TERM INT
+        while :; do
+            python3 -B "$base/wifi_spi_board.py" --config "$base/auto.json" 9>&- &
+            child=$!
+            wait "$child"
+            child=
+            sleep 3
+        done
+        ;;
+    stop)
+        pid=$(cat "$pidfile" 2>/dev/null) || exit 0
+        case "$pid" in ''|*[!0-9]*) exit 1;; esac
+        if tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fxq "$service"; then
+            kill "$pid" || exit 1
+            for i in 1 2 3 4 5; do
+                [ -f "$pidfile" ] || exit 0
+                sleep 1
+            done
+            exit 1
+        fi
+        ;;
+    restart) "$service" stop && "$service" start ;;
+    *) exit 2 ;;
+esac
